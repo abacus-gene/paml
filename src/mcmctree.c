@@ -183,7 +183,7 @@ struct DATA { /* locus-specific data and tree information */
 }  data;
 
 struct MCMCPARAMETERS {
-   int burnin, nsample, sampfreq, usedata, saveconP, print;
+   int burnin, nsample, sampfreq, usedata, saveconP, print, incLike;
    int nsteplength, steplengthOffset[8];
    char  *accept;
    double *steplength, *Pjump;
@@ -213,6 +213,27 @@ char *Btransform[] = { "", "square root", "logarithm", "arcsin" };
 #define MCMCTREE  1
 #include "treesub.c"
 
+
+/* Check once, before usedata=3 exits or the tree reader changes duplication. */
+static int RequestTaylor(void)
+{
+#ifdef INFINITESITES
+   const char *reason = "infinite sites";
+#else
+   const char *reason = NULL;
+
+   if (mcmc.usedata != 2) reason = "requires usedata = 2";
+   else if (mcmc.print < 0) reason = "summary only";
+   else if (com.clock != 2 && com.clock != 3) reason = "requires clock = 2 or 3";
+   else if (com.checkpoint) reason = "checkpointing or resuming";
+   else if (tipdate.flag) reason = "tip dates";
+   else if (stree.duplication) reason = "shared node ages";
+   else if (data.pfossilerror[0]) reason = "fossil-error model";
+   if (!reason) return 1;
+#endif
+   printf("incremental mode off: %s\n", reason);
+   return 0;
+}
 
 int main(int argc, char *argv[])
 {
@@ -258,6 +279,7 @@ int main(int argc, char *argv[])
 
    starttimer();
    GetOptions(ctlf);
+   if (mcmc.incLike) mcmc.incLike = RequestTaylor();
 
    fout = zfopen(com.outf, "w");
    fprintf(fout, "MCMCTREE (%s) %s\n", pamlVerStr, com.seqf);
@@ -1209,6 +1231,176 @@ double lnLTaylor(int nb, double z[], double g[], double H[])
    return(lnL);
 }
 
+static double TaylorZ(int locus, int ib, double b)
+{
+   double mle = data.blMLE[locus][ib], e, cJC = (com.ncode - 1.0) / com.ncode;
+   if (data.transform == LOG_B) {
+      e = (mle < 1e-5 ? 0.1 : 0);  /* keep in sync with ReadBlengthGH */
+      return log((b + e) / (mle + e));
+   }
+   if (data.transform == SQRT_B) b = sqrt(b);
+   else if (data.transform == ARCSIN_B) b = 2 * asin(sqrt(cJC - cJC*exp(-b / cJC)));
+   return b - mle;
+}
+
+/* Incremental Taylor likelihood, dIHlHIb, 2026-12-28 (GPLv3).
+   One species edge belongs to at most one unrooted gene edge.  Store the
+   gene node for the inverse lookup, not a flattened sum: preserve the
+   original path order and add the two root paths separately. */
+static struct TaylorCache {
+   int nb, *edge, *node, ready, nchange, index[3];
+   double *z, *q, next[3], d[3];
+} *taylor;
+static double maxTaylorDrift;
+
+static void InitTaylor(void)
+{
+   int l, i, j, k, a, b, root, top;
+   struct TREEN *p;
+   struct TaylorCache *c;
+
+   taylor = (struct TaylorCache*)calloc(data.ngene, sizeof(*taylor));
+   if (!taylor) zerror("oom InitTaylor");
+   maxTaylorDrift = 0;
+   for (l = 0; l < data.ngene; l++) {
+      c = taylor + l;
+      c->nb = 2 * data.ns[l] - 3;
+      c->edge = (int*)malloc(stree.nnode * sizeof(int));
+      c->node = (int*)malloc(c->nb * sizeof(int));
+      c->z = (double*)malloc(2 * c->nb * sizeof(double));
+      if (!c->edge || !c->node || !c->z) zerror("oom InitTaylor locus");
+      c->q = c->z + c->nb;
+      /* ReadBlengthGH already symmetrizes transformed Hessians. For raw
+         input the upper triangle is unused by lnLTaylor. Mirror it here
+         so commits can stream a row instead of striding down a column. */
+      if (!data.transform)
+         for (i = 0; i < c->nb; i++)
+            for (j = 0; j < i; j++)
+               data.Hessian[l][j*c->nb+i] = data.Hessian[l][i*c->nb+j];
+      for (i = 0; i < stree.nnode; i++) c->edge[i] = -1;
+      for (i = 0; i < c->nb; i++) c->node[i] = -1;
+      p = gnodes[l];
+      root = data.root[l];
+      a = p[root].sons[0];
+      b = p[root].sons[1];
+      for (i = 0; i < c->nb + 2; i++) {
+         if (i == root) continue;
+         k = p[i == b ? a : i].ibranch;
+         if (k < 0 || k >= c->nb) zerror("bad Taylor index");
+         if (i != b) c->node[k] = i;
+         top = p[p[i].father].ipop;
+         for (j = p[i].ipop; j != top; j = stree.nodes[j].father) {
+            if (j < 0 || j >= stree.nnode || c->edge[j] != -1)
+               zerror("bad Taylor path");
+            c->edge[j] = k;
+         }
+      }
+      for (i = 0; i < c->nb; i++)
+         if (c->node[i] < 0) zerror("missing Taylor edge");
+   }
+   puts("Incremental Taylor likelihood enabled");
+}
+
+static void FreeTaylor(void)
+{
+   int l;
+   printf("\nMaximum relative Taylor drift = %.9g\n", maxTaylorDrift);
+   for (l = 0; l < data.ngene; l++) {
+      free(taylor[l].edge);
+      free(taylor[l].node);
+      free(taylor[l].z);
+   }
+   free(taylor);
+   taylor = NULL;
+}
+
+/* Called from the original full calculation at startup and at every
+   refresh. Check the old value before replacing it. */
+static void ResetTaylor(int locus, double z[], double score)
+{
+   struct TaylorCache *c = taylor + locus;
+   int i, j, n = c->nb;
+   double *H = data.Hessian[locus], gap, err;
+
+   if (!isfinite(score)) zerror("nonfinite Taylor score");
+   if (c->ready) {
+      /* Opposite errors can cancel in the sum across loci. */
+      gap = fabs(score - data.lnpDi[locus]);
+      err = gap / (1 + fabs(score));
+      if (!(gap <= 0.001))
+         zerror("incremental Taylor absolute drift at locus %d: %.9g", locus + 1, gap);
+      if (!(err <= 1e-6))
+         zerror("incremental Taylor relative drift at locus %d: %.9g", locus + 1, err);
+      if (err > maxTaylorDrift) maxTaylorDrift = err;
+   }
+   memcpy(c->z, z, n * sizeof(double));
+   memcpy(c->q, data.Gradient[locus], n * sizeof(double));
+   for (i = 0; i < n; i++) {
+      for (j = 0; j < n; j++)
+         c->q[i] += H[i*n + j] * z[j];
+      if (!isfinite(c->q[i])) zerror("nonfinite Taylor gradient");
+   }
+   c->ready = 1;
+}
+
+static double TaylorPath(int locus, int i)
+{
+   struct TREEN *p = gnodes[locus];
+   int j, dad, top = p[p[i].father].ipop;
+   double b = 0;
+   for (j = p[i].ipop; j != top; j = dad) {
+      dad = stree.nodes[j].father;
+      b += (stree.nodes[dad].age - stree.nodes[j].age) * stree.nodes[j].rates[locus];
+   }
+   return b;
+}
+
+/* q = g + H z.  Trial change = d'q + d'Hd/2.  Rejection simply discards
+   the scratch entries.  Age moves touch at most three species edges. */
+static double TrialTaylor(int locus, int count, const int species[])
+{
+   struct TaylorCache *c = taylor + locus;
+   struct TREEN *root = gnodes[locus] + data.root[locus];
+   int i, j, k, a, b, n = c->nb;
+   double *H = data.Hessian[locus], length, delta = 0;
+
+   c->nchange = 0;
+   for (i = 0; i < count; i++) {
+      a = c->edge[species[i]];
+      if (a < 0) continue;
+      for (j = 0; j < c->nchange; j++)
+         if (c->index[j] == a) break;
+      if (j < c->nchange) continue;
+
+      k = c->node[a];
+      length = TaylorPath(locus, k);
+      if (k == root->sons[0]) length += TaylorPath(locus, root->sons[1]);
+      c->index[j] = a;
+      c->next[j] = TaylorZ(locus, a, length);
+      c->d[j] = c->next[j] - c->z[a];
+      delta += c->d[j] * (c->q[a] + c->d[j] * H[a*n + a] / 2);
+      for (k = 0; k < j; k++) {
+         b = c->index[k];
+         delta += c->d[j] * c->d[k] * H[a*n + b];
+      }
+      c->nchange++;
+   }
+   if (!isfinite(delta * BFbeta)) zerror("nonfinite Taylor change");
+   return delta * BFbeta;
+}
+
+static void CommitTaylor(int locus)
+{
+   struct TaylorCache *c = taylor + locus;
+   int i, j, a, n = c->nb;
+   double *H = data.Hessian[locus];
+   for (j = 0; j < c->nchange; j++) {
+      a = c->index[j];
+      c->z[a] = c->next[j];
+      for (i = 0; i < n; i++) c->q[i] += c->d[j] * H[a*n + i];
+   }
+}
+
 double lnpD_locus_Approx(int locus)
 {
    /* This calculates the likelihood using the normal approxiamtion (Thorne et al.
@@ -1225,8 +1417,7 @@ double lnpD_locus_Approx(int locus)
    */
    int debug = 0, j, ib, nb = tree.nnode - 1 - 1;  /* don't use tree.nbranch, which is not up to date. */
    int son1 = nodes[tree.root].sons[0], son2 = nodes[tree.root].sons[1];
-   double lnL = 0, z[NS * 2 - 1], *g = data.Gradient[locus], *H = data.Hessian[locus], cJC = (com.ncode - 1.0) / com.ncode;
-   double bTlog = 1e-5, elog = 0.1, e;   /* change the same line in ReadBlengthGH() as well  */
+   double lnL = 0, z[NS * 2 - 1], *g = data.Gradient[locus], *H = data.Hessian[locus];
 
    /* construct branch lengths */
    for (j = 0; j < tree.nnode; j++) {
@@ -1237,17 +1428,7 @@ double lnpD_locus_Approx(int locus)
       else
          z[ib] = nodes[j].branch;
 
-      if (data.transform == LOG_B) {         /* logarithm transform, MLE not transformed */
-         e = (data.blMLE[locus][ib] < bTlog ? elog : 0);
-         z[ib] = log((z[ib] + e) / (data.blMLE[locus][ib] + e));
-      }
-      else {
-         if (data.transform == SQRT_B)           /* sqrt transform, MLE transformed */
-            z[ib] = sqrt(z[ib]);
-         else if (data.transform == ARCSIN_B)    /* arcsin transform, MLE transformed */
-            z[ib] = 2 * asin(sqrt(cJC - cJC*exp(-z[ib] / cJC)));
-         z[ib] -= data.blMLE[locus][ib];
-      }
+      z[ib] = TaylorZ(locus, ib, z[ib]);
    }
 
    if (debug) {
@@ -1258,6 +1439,7 @@ double lnpD_locus_Approx(int locus)
    }
 
    lnL = lnLTaylor(nb, z, g, H);
+   if (taylor) ResetTaylor(locus, z, lnL * BFbeta);
 
    return (lnL);
 }
@@ -1494,13 +1676,13 @@ int GenerateBlengthGH(char infile[])
 int GetOptions(char *ctlf)
 {
    int  transform0 = ARCSIN_B; /* default transform: SQRT_B, LOG_B, ARCSIN_B */
-   int  iopt, i, j, nopt = 32, lline = 4096;
+   int  iopt, i, j, nopt = 33, lline = 4096;
    char line[4096], *pline, opt[33], *comment = "*#", ch;
    char *optstr[] = { "seed", "seqfile","treefile", "outfile", "mcmcfile", "checkpoint", "BayesFactorBeta",
         "seqtype", "aaRatefile", "icode", "noisy", "usedata", "ndata", "duplication", "model", "clock",
         "TipDate", "RootAge", "fossilerror", "alpha", "ncatG", "cleandata",
         "BDparas", "kappa_gamma", "alpha_gamma", "rgene_gamma", "sigma2_gamma", 
-        "print", "burnin", "sampfreq", "nsample", "finetune" };
+        "print", "burnin", "sampfreq", "nsample", "finetune", "incLike" };
    double t = 1, *eps = mcmc.steplength;
    FILE  *fctl = zfopen(ctlf, "r");
 
@@ -1615,6 +1797,12 @@ int GetOptions(char *ctlf)
                   puts("finetune is deprecated now.");
                   break;
                   sscanf(pline + 1, "%d:%lf%lf%lf%lf%lf%lf", &j, eps, eps + 1, eps + 2, eps + 3, eps + 4, eps + 5);
+                  break;
+               case (32):
+                  j = sscanf(pline + 1, "%lf %c", &t, &ch);
+                  if (j < 1 || (t != 0 && t != 1) || (j == 2 && !strchr(comment, ch)))
+                     zerror("incLike must be 0 or 1");
+                  mcmc.incLike = (int)t;
                   break;
                }
                break;
@@ -3495,6 +3683,13 @@ int UpdateTimes(double *lnL, double steplength[], char accept[])
       }
 
       for (locus = 0, lnLd = 0; locus < data.ngene; locus++) {
+         if (taylor) {
+            int edges[3] = { sons[0], sons[1], is };
+            double delta = TrialTaylor(locus, is == stree.root ? 2 : 3, edges);
+            lnpDinew[locus] = data.lnpDi[locus] + delta;
+            lnLd += delta;
+            continue;
+         }
          UseLocus(locus, 1, mcmc.usedata, 0);
 
          if (mcmc.saveconP) {
@@ -3515,8 +3710,10 @@ int UpdateTimes(double *lnL, double steplength[], char accept[])
          accept[is - stree.nspecies] = (char)1;
          data.lnpT = lnpTnew;
          if (com.clock == 3) data.lnpR = lnpRnew;
-         for (locus = 0; locus < data.ngene; locus++)
+         for (locus = 0; locus < data.ngene; locus++) {
             data.lnpDi[locus] = lnpDinew[locus];
+            if (taylor) CommitTaylor(locus);
+         }
          *lnL += lnLd;
          if (mcmc.usedata == 1) switchconPin();
          if (debug == 2) printf(" Y (lnL = %.4f)\n", *lnL);
@@ -3527,8 +3724,9 @@ int UpdateTimes(double *lnL, double steplength[], char accept[])
             stree.nodes[mirrors[j]].age = t;
 
          if (debug == 2) printf(" N (lnL = %.4f)\n", *lnL);
-         for (locus = 0; locus < data.ngene; locus++)
-            AcceptRejectLocus(locus, 0);  /* reposition conP */
+         if (!taylor)
+            for (locus = 0; locus < data.ngene; locus++)
+               AcceptRejectLocus(locus, 0);  /* reposition conP */
       }
 
       if (debug) printStree();
@@ -3894,7 +4092,7 @@ int UpdateRates(double *lnL, double steplength[], char accept[])
          stree.nodes[inode].rates[locus] = rnew = exp(ynew);
          lnacceptance = ynew - y;              /* proposal ratio */
 
-         UseLocus(locus, 1, mcmc.usedata, 0);  /* copyconP=1 */
+         if (!taylor) UseLocus(locus, 1, mcmc.usedata, 0);  /* copyconP=1 */
 
          if (mcmc.saveconP) {
             for(j=0; j<stree.nspecies * 2 - 1; j++)
@@ -3903,14 +4101,21 @@ int UpdateRates(double *lnL, double steplength[], char accept[])
          }
          lnpRd = lnpriorRatioRates(locus, inode, r);
          lnacceptance += lnpRd;
-         lnpDinew = lnpD_locus(locus);
-         lnLd = lnpDinew - data.lnpDi[locus];
+         if (taylor) {
+            lnLd = TrialTaylor(locus, 1, &inode);
+            lnpDinew = data.lnpDi[locus] + lnLd;
+         }
+         else {
+            lnpDinew = lnpD_locus(locus);
+            lnLd = lnpDinew - data.lnpDi[locus];
+         }
          lnacceptance += lnLd;
          if (lnacceptance > 0 || rndu() < exp(lnacceptance)) {
             accept[locus*(2 * stree.nspecies - 2) + inode - (inode >= stree.root)] = (char)1;
             if (mcmc.usedata == 1) AcceptRejectLocus(locus, 1);
             data.lnpR += lnpRd;
             data.lnpDi[locus] = lnpDinew;
+            if (taylor) CommitTaylor(locus);
             *lnL += lnLd;
          }
          else {
@@ -4536,6 +4741,7 @@ int MCMC(FILE* fout)
    printf("\nInitial parameters (np = %d):\n", com.np);
    for (j = 0; j < com.np; j++) printf(" %9.6f", x[j]);
    printf("\n");
+   if (mcmc.incLike) InitTaylor();
    lnL = lnpData(data.lnpDi);
    printf("\nlnL0 = %9.2f\n", lnL);
 
@@ -4627,12 +4833,21 @@ int MCMC(FILE* fout)
          printf(" %s\n", printtime(timestr));
       }
       
+      /* Mixing preserves branch lengths in real arithmetic only. Bound
+         drift with full, checked recomputations, including the last round. */
+      if (taylor && ((ir + 1LL + mcmc.burnin) % 1000 == 0 || ir + 1 == k)) {
+         double full = lnpData(data.lnpDi);
+         if (!(fabs(lnL - full) <= 0.001)) zerror("incremental total drifted");
+         lnL = full;
+      }
+
       /* save MCMC state */
       if (com.checkpoint == 1 && k > 100 && ir > 0
          && (ir + 1) % (int)(k * com.checkpointp) == 0)
          SaveMCMCstate(com.checkpointf, ir, data.lnpR, lnL);
    }  /* for(ir) */
 
+   if (taylor) FreeTaylor();
    if (mcmc.print) fclose(fmcmc);
    
    if (BFbeta != 1) printf("\nBFbeta = %8.6f  E_b(lnf(X)) = %9.4f\n", BFbeta, mlnL);

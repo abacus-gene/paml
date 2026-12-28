@@ -9,6 +9,7 @@
          ndata = 1
        seqtype = 0 * 0 : nucleotides; 1:codons; 2:AAs
        usedata = 1 * 0: no data; 1:seq Like; 2:normal approximation; 3:out.BV(in.BV)
+       incLike = 0 * 1: incremental likelihood (usedata = 2, clock = 2 or 3, checkpoint = 0)
          clock = 2 * 1: Global clock; 2: independent rates; 3: correlated rates
 *      RootAge = 'B(3.20,4.51,0.025,0.01)'  * safe constraint on root age, used if no fossil for root.
 
